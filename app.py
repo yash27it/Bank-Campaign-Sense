@@ -3,7 +3,10 @@ import pandas as pd
 import joblib
 import matplotlib.pyplot as plt
 import io
- 
+import tempfile
+import sqlite3
+import os
+
 # ---------------- PAGE CONFIG ----------------
 st.set_page_config(page_title="Bank Campaign App", page_icon="🏦", layout="wide")
 
@@ -131,18 +134,74 @@ if st.button("Predict"):
     ax.set_ylabel("Probability")
     st.pyplot(fig)
 
-# ---------------- CSV UPLOAD ----------------
+# ---------------- BULK UPLOAD (CSV/JSON/Excel/SQLite/.sql) ----------------
 st.markdown("---")
-st.subheader("📂 Bulk Prediction (Upload CSV)")
+st.subheader("📂 Bulk Prediction (Upload CSV / JSON / Excel / SQLite / SQL script)")
 
-file = st.file_uploader("Upload CSV File")
+file = st.file_uploader("Upload file", type=['csv', 'json', 'xls', 'xlsx', 'db', 'sqlite', 'sql'])
 
 if file is not None:
+    filename = file.name
+    ext = filename.split('.')[-1].lower()
+
+    data = None
+    tmp_db_path = None
+
     try:
-        data = pd.read_csv(file)
+        if ext == 'csv':
+            data = pd.read_csv(file)
+        elif ext in ('xls', 'xlsx'):
+            data = pd.read_excel(file)
+        elif ext == 'json':
+            try:
+                data = pd.read_json(file)
+            except ValueError:
+                # try line-delimited json
+                data = pd.read_json(file, lines=True)
+        elif ext in ('db', 'sqlite'):
+            # write uploaded bytes to a temp file and read first table
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.' + ext)
+            tmp.write(file.getvalue())
+            tmp.close()
+            tmp_db_path = tmp.name
+            conn = sqlite3.connect(tmp_db_path)
+            try:
+                tables = pd.read_sql_query("SELECT name FROM sqlite_master WHERE type='table'", conn)
+                if tables.empty:
+                    raise ValueError('No tables found in uploaded SQLite database')
+                first_table = tables['name'].iloc[0]
+                data = pd.read_sql_query(f"SELECT * FROM '{first_table}'", conn)
+            finally:
+                conn.close()
+        elif ext == 'sql':
+            # treat uploaded SQL as script: create temp sqlite DB, execute script, read first table
+            sql_text = file.getvalue().decode('utf-8', errors='ignore')
+            tmp_db = tempfile.NamedTemporaryFile(delete=False, suffix='.db')
+            tmp_db.close()
+            tmp_db_path = tmp_db.name
+            conn = sqlite3.connect(tmp_db_path)
+            try:
+                conn.executescript(sql_text)
+                tables = pd.read_sql_query("SELECT name FROM sqlite_master WHERE type='table'", conn)
+                if tables.empty:
+                    raise ValueError('No tables created by SQL script')
+                first_table = tables['name'].iloc[0]
+                data = pd.read_sql_query(f"SELECT * FROM '{first_table}'", conn)
+            finally:
+                conn.close()
+        else:
+            st.error("Unsupported file type")
     except Exception as e:
         st.error(f"⚠️ Could not read uploaded file: {e}")
-    else:
+    finally:
+        # remove any temporary DB file
+        if tmp_db_path and os.path.exists(tmp_db_path):
+            try:
+                os.remove(tmp_db_path)
+            except Exception:
+                pass
+
+    if data is not None:
         # Define required columns: numeric inputs + categorical encoders
         numeric_cols = ["age", "balance", "duration", "campaign"]
         cat_cols = list(encoders.keys())
